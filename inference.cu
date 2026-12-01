@@ -1,4 +1,6 @@
-#include <iostream>
+﻿#include <iostream>
+#include <mma.h>
+#include <cuda_fp16.h>
 #include <vector>
 #include <string>
 #include <fstream>
@@ -212,6 +214,16 @@ void init_static_pointers() {
     //       TOTAL_ELEMENTS, TOTAL_ELEMENTS * sizeof(float) / (1024.0 * 1024.0));
 }
 
+// Pad both dimensions: FC1 [120,256] -> [128,256], FC2 [84,120] -> [96,128].
+template<int IN, int OUT, int IN_PAD, int OUT_PAD>
+__global__ void prepare_fc_half(const float* src, half* dst) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < OUT_PAD * IN_PAD) {
+        int row = i / IN_PAD, col = i % IN_PAD;
+        dst[i] = __float2half(row < OUT && col < IN ? src[row * IN + col] : 0.0f);
+    }
+}
+
 void process_batch(
     cudaStream_t stream,
     const float* d_input, int cur_batch,
@@ -220,7 +232,7 @@ void process_batch(
     float* d_pool2_out, float* d_if3_v, float* d_if3_out,
     float* d_if4_v, float* d_if4_out, float* d_logits_sum,
     float* d_fc1_w,   float* d_fc1_b,   float* d_fc2_w,   float* d_fc2_b,
-    float* d_fc3_w,   float* d_fc3_b);
+    float* d_fc3_w,   float* d_fc3_b, const half* d_fc1_w_half, const half* d_fc2_w_half);
 
 // ===================================================================================
 // Helper for CUDA Error Handling - DO NOT MODIFY BEGIN
@@ -316,6 +328,17 @@ std::vector<int> scnn_inference(
         return predictions;
     }
 
+    half* d_fc1_w_half = nullptr;
+    half* d_fc2_w_half = nullptr;
+    checkCudaErrors(cudaMalloc(&d_fc1_w_half, 128 * FC1_IN * sizeof(half)));
+    checkCudaErrors(cudaMalloc(&d_fc2_w_half, 96 * 128 * sizeof(half)));
+    prepare_fc_half<FC1_IN, FC1_OUT, 256, 128><<<128, 256>>>(d_fc1_w, d_fc1_w_half);
+    checkCudaErrors(cudaGetLastError());
+    prepare_fc_half<FC2_IN, FC2_OUT, 128, 96><<<48, 256>>>(d_fc2_w, d_fc2_w_half);
+    checkCudaErrors(cudaGetLastError());
+    // Both non-blocking streams must see completed weight conversion.
+    checkCudaErrors(cudaDeviceSynchronize());
+
     // 两块独立的 pinned host memory，使两个 D2H 拷贝可以真正异步执行。
     float* h_logits_1 = nullptr;
     float* h_logits_2 = nullptr;
@@ -362,7 +385,7 @@ std::vector<int> scnn_inference(
                     d_pool2_out, d_if3_v, d_if3_out,
                     d_if4_v, d_if4_out, d_logits_sum,
                     d_fc1_w, d_fc1_b, d_fc2_w, d_fc2_b,
-                    d_fc3_w, d_fc3_b);
+                    d_fc3_w, d_fc3_b, d_fc1_w_half, d_fc2_w_half);
 
         int cur_batch_2 = std::min(BATCH, num_images - base - BATCH);
         if(cur_batch_2 > 0)
@@ -384,7 +407,7 @@ std::vector<int> scnn_inference(
                         d_pool2_out_2, d_if3_v_2, d_if3_out_2,
                         d_if4_v_2, d_if4_out_2, d_logits_sum_2,
                         d_fc1_w, d_fc1_b, d_fc2_w, d_fc2_b,
-                        d_fc3_w, d_fc3_b);
+                        d_fc3_w, d_fc3_b, d_fc1_w_half, d_fc2_w_half);
         }
 
         // 5. 把 logits_sum 拷回 CPU，除以 T，然后 argmax 得到预测类别
@@ -436,6 +459,8 @@ std::vector<int> scnn_inference(
         }
     } // image loop
 
+    checkCudaErrors(cudaFree(d_fc1_w_half));
+    checkCudaErrors(cudaFree(d_fc2_w_half));
     checkCudaErrors(cudaFree(d_all_images));
     checkCudaErrors(cudaFreeHost(h_logits_1));
     checkCudaErrors(cudaFreeHost(h_logits_2));
@@ -896,6 +921,48 @@ __global__ void fc_if_forward_batch_optimized(
     }
 }
 
+// One full warp computes 16 samples x 16 outputs. Keep neuron state in FP32.
+template<int IN, int OUT, int IN_PAD>
+__global__ void fc_if_wmma(const float* input, const half* weights,
+    const float* bias, float* membrane, float* spikes, int batch_size) {
+    using namespace nvcuda;
+    __shared__ __align__(32) half a_tile[16 * 16];
+    __shared__ __align__(32) float c_tile[16 * 16];
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c;
+    wmma::fill_fragment(c, 0.0f);
+    const int sample_base = blockIdx.y * 16;
+    const int output_base = blockIdx.x * 16;
+    for (int k = 0; k < IN_PAD; k += 16) {
+        for (int i = threadIdx.x; i < 256; i += 32) {
+            int sample = sample_base + i / 16;
+            int feature = k + i % 16;
+            a_tile[i] = __float2half(sample < batch_size && feature < IN
+                ? input[sample * IN + feature] : 0.0f);
+        }
+        __syncwarp();
+        wmma::load_matrix_sync(a, a_tile, 16);
+        // Row-major W[out,in] is column-major W-transpose[in,out].
+        wmma::load_matrix_sync(b, weights + output_base * IN_PAD + k, IN_PAD);
+        wmma::mma_sync(c, a, b, c);
+        __syncwarp();
+    }
+    wmma::store_matrix_sync(c_tile, c, 16, wmma::mem_row_major);
+    __syncwarp();
+    for (int i = threadIdx.x; i < 256; i += 32) {
+        int sample = sample_base + i / 16;
+        int output = output_base + i % 16;
+        if (sample < batch_size && output < OUT) {
+            int pos = sample * OUT + output;
+            float v = membrane[pos] + (c_tile[i] + bias[output]);
+            bool fired = v >= 1.0f;
+            spikes[pos] = fired ? 1.0f : 0.0f;
+            membrane[pos] = fired ? 0.0f : v;
+        }
+    }
+}
+
 // logits_sum[n, k] += logits_t[n, k]
 __global__ void fc3_and_accumulate_batch(
     const float* __restrict__ x,      // [N,84]
@@ -1286,7 +1353,7 @@ void process_batch(
     float* d_pool2_out, float* d_if3_v, float* d_if3_out,
     float* d_if4_v, float* d_if4_out, float* d_logits_sum,
     float* d_fc1_w,   float* d_fc1_b,   float* d_fc2_w,   float* d_fc2_b,
-    float* d_fc3_w,   float* d_fc3_b)
+    float* d_fc3_w,   float* d_fc3_b, const half* d_fc1_w_half, const half* d_fc2_w_half)
 {
     // (1) conv1: [1,28,28] -> [6,24,24]
     {
@@ -1397,32 +1464,26 @@ void process_batch(
 
         // (8) fc1 + IF3: [N,256] -> [N,120] -> spike
         {
-            int total = cur_batch * FC1_OUT;
-            int blocks_fc1 = (total + THREADS - 1) / THREADS;
-            fc_if_forward_batch_optimized<<<blocks_fc1, THREADS, 0, stream>>>(
+            dim3 grid_fc1((FC1_OUT + 15) / 16, (cur_batch + 15) / 16);
+            fc_if_wmma<FC1_IN, FC1_OUT, 256><<<grid_fc1, 32, 0, stream>>>(
                 d_pool2_out,   // x: [N,256]
-                d_fc1_w, d_fc1_b,
+                d_fc1_w_half, d_fc1_b,
                 d_if3_v,       // v: [N,120]
                 d_if3_out,     // out: [N,120]
-                cur_batch,
-                FC1_IN, FC1_OUT,
-                1.0f           // threshold
+                cur_batch
             );
             checkCudaErrors(cudaGetLastError());
         }
 
         // (9) fc2 + IF4: [N,120] -> [N,84] -> spike
         {
-            int total = cur_batch * FC2_OUT;
-            int blocks_fc2 = (total + THREADS - 1) / THREADS;
-            fc_if_forward_batch_optimized<<<blocks_fc2, THREADS, 0, stream>>>(
+            dim3 grid_fc2((FC2_OUT + 15) / 16, (cur_batch + 15) / 16);
+            fc_if_wmma<FC2_IN, FC2_OUT, 128><<<grid_fc2, 32, 0, stream>>>(
                 d_if3_out,     // x: [N,120]
-                d_fc2_w, d_fc2_b,
+                d_fc2_w_half, d_fc2_b,
                 d_if4_v,       // v: [N,84]
                 d_if4_out,     // out: [N,84]
-                cur_batch,
-                FC2_IN, FC2_OUT,
-                1.0f
+                cur_batch
             );
             checkCudaErrors(cudaGetLastError());
         }
