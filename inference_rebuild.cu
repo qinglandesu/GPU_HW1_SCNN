@@ -61,7 +61,7 @@ __global__ void fc3_and_accumulate_batch(
     int N, int IN, int OUT            // IN=84, OUT=10
 );
 
-template<int BLOCK_H, int BLOCK_W>
+template<int BLOCK_H, int BLOCK_W, int OUT_GROUP>
 __global__ void conv1_forward_shared_const(
     const float* __restrict__ in,
     float* __restrict__ out,
@@ -70,7 +70,7 @@ __global__ void conv1_forward_shared_const(
     int W_in
 );
 
-template<int BLOCK_H, int BLOCK_W>
+template<int BLOCK_H, int BLOCK_W, int OUT_GROUP>
 __global__ void conv2_if2_forward_shared_const(
     const float* __restrict__ in,
     float* __restrict__ v,          // IF2膜电位
@@ -288,19 +288,20 @@ std::vector<int> scnn_inference(
         {
             constexpr int BLOCK_H = 16;
             constexpr int BLOCK_W = 16;
+            constexpr int C1_GROUP = 3; // 同一输入 tile 供 3 个输出通道复用
 
             dim3 block(BLOCK_W, BLOCK_H);
             dim3 grid(
                 (C1_W + BLOCK_W - 1) / BLOCK_W, // C1_W=24
                 (C1_H + BLOCK_H - 1) / BLOCK_H, // C1_H=24
-                cur_batch * C1_OUT_C            // 6
+                cur_batch * ((C1_OUT_C + C1_GROUP - 1) / C1_GROUP)
             );
 
             size_t shared_bytes =
                 C1_IN_C * (BLOCK_H + C1_K - 1) * (BLOCK_W + C1_K - 1) * sizeof(float);
             // = 1 * 20 * 20 = 400 float ≈ 1.6KB
 
-            conv1_forward_shared_const<BLOCK_H, BLOCK_W>
+            conv1_forward_shared_const<BLOCK_H, BLOCK_W, C1_GROUP>
                 <<<grid, block, shared_bytes, stream>>>(
                     d_input,       // [cur_batch,1,28,28]
                     d_conv1_out,   // [cur_batch,6,24,24]
@@ -343,19 +344,20 @@ std::vector<int> scnn_inference(
             {
                 constexpr int BLOCK_H = 8;
                 constexpr int BLOCK_W = 8;
+                constexpr int C2_GROUP = 16; // 同一输入 tile 供全部 16 个输出通道复用
 
                 dim3 block(BLOCK_W, BLOCK_H);
                 dim3 grid(
                     (C2_W + BLOCK_W - 1) / BLOCK_W, // C2_W=8
                     (C2_H + BLOCK_H - 1) / BLOCK_H, // C2_H=8
-                    cur_batch * C2_OUT_C            // 16
+                    cur_batch * ((C2_OUT_C + C2_GROUP - 1) / C2_GROUP)
                 );
 
                 size_t shared_bytes =
                     C2_IN_C * (BLOCK_H + C2_K - 1) * (BLOCK_W + C2_K - 1) * sizeof(float);
                 // = 6 * 12 * 12 = 864 float ≈ 3.4KB
 
-                conv2_if2_forward_shared_const<BLOCK_H, BLOCK_W>
+                conv2_if2_forward_shared_const<BLOCK_H, BLOCK_W, C2_GROUP>
                     <<<grid, block, shared_bytes, stream>>>(
                         d_pool1_out,   // [cur_batch,6,12,12]
                         d_if2_v,       // IF2膜电位
@@ -530,6 +532,7 @@ int main(int argc, char* argv[]) {
 // ===================================================================================
 // Main Function -  DO NOT MODIFY BEGIN
 // ===================================================================================
+
 
     // Synchronize to ensure all GPU work is done before stopping the timer
     checkCudaErrors(cudaDeviceSynchronize());
@@ -743,7 +746,8 @@ template<
     int STRIDE,
     int PADDING,
     int BLOCK_H,
-    int BLOCK_W
+    int BLOCK_W,
+    int OUT_GROUP
 >
 __device__ void conv_shared_core(
     const float* __restrict__ in,
@@ -764,9 +768,10 @@ __device__ void conv_shared_core(
     int tx = threadIdx.x;
     int ty = threadIdx.y;
 
-    int co_n = blockIdx.z;
-    int n  = co_n / C_OUT;
-    int co = co_n % C_OUT;
+    // grid.z: [batch, 输出通道组]；每组只加载一次输入 tile。
+    int groups = (C_OUT + OUT_GROUP - 1) / OUT_GROUP;
+    int n = blockIdx.z / groups;
+    int co0 = (blockIdx.z % groups) * OUT_GROUP;
     if (n >= N) return;
 
     constexpr int TILE_H = BLOCK_H + K - 1;
@@ -799,38 +804,40 @@ __device__ void conv_shared_core(
     int w_out = out_w0 + tx;
     if (h_out >= H_out || w_out >= W_out) return;
 
-    float sum = b[co];
-    int w_base_co = co * (C_IN * K * K);
-
-    #pragma unroll
-    for (int ci = 0; ci < C_IN; ++ci) {
-        int w_base_ci = w_base_co + ci * (K * K);
+    for (int co = co0; co < co0 + OUT_GROUP && co < C_OUT; ++co) {
+        float sum = b[co];
+        int w_base_co = co * (C_IN * K * K);
 
         #pragma unroll
-        for (int kh = 0; kh < K; ++kh) {
-            int th = ty + kh;
+        for (int ci = 0; ci < C_IN; ++ci) {
+            int w_base_ci = w_base_co + ci * (K * K);
 
             #pragma unroll
-            for (int kw = 0; kw < K; ++kw) {
-                int tw = tx + kw;
+            for (int kh = 0; kh < K; ++kh) {
+                int th = ty + kh;
 
-                int idx_s = (ci * TILE_H + th) * TILE_W + tw;
-                float vin = s_in[idx_s];
+                #pragma unroll
+                for (int kw = 0; kw < K; ++kw) {
+                    int tw = tx + kw;
 
-                int idx_w = w_base_ci + kh * K + kw;
-                float ww  = w[idx_w];
+                    int idx_s = (ci * TILE_H + th) * TILE_W + tw;
+                    float vin = s_in[idx_s];
 
-                sum += vin * ww;
+                    int idx_w = w_base_ci + kh * K + kw;
+                    float ww  = w[idx_w];
+
+                    sum += vin * ww;
+                }
             }
         }
-    }
 
-    int idx_out = ((n * C_OUT + co) * H_out + h_out) * W_out + w_out;
-    out[idx_out] = sum;
+        int idx_out = ((n * C_OUT + co) * H_out + h_out) * W_out + w_out;
+        out[idx_out] = sum;
+    }
 }
 
 // conv1: 1x28x28 -> 6x24x24
-template<int BLOCK_H, int BLOCK_W>
+template<int BLOCK_H, int BLOCK_W, int OUT_GROUP>
 __global__ void conv1_forward_shared_const(
     const float* __restrict__ in,
     float* __restrict__ out,
@@ -844,7 +851,7 @@ __global__ void conv1_forward_shared_const(
     conv_shared_core<
         1, 6,        // C_IN, C_OUT
         5, 1, 0,     // K, STRIDE, PADDING
-        BLOCK_H, BLOCK_W
+        BLOCK_H, BLOCK_W, OUT_GROUP
     >(in,
       d_conv1_w_const,   // constant 权重
       d_conv1_b_const,   // constant 偏置
@@ -861,7 +868,8 @@ template<
     int STRIDE,
     int PADDING,
     int BLOCK_H,
-    int BLOCK_W
+    int BLOCK_W,
+    int OUT_GROUP
 >
 __device__ void conv_if_shared_core(
     const float* __restrict__ in,
@@ -884,9 +892,10 @@ __device__ void conv_if_shared_core(
     int tx = threadIdx.x;
     int ty = threadIdx.y;
 
-    int co_n = blockIdx.z;
-    int n  = co_n / C_OUT;
-    int co = co_n % C_OUT;
+    // grid.z: [batch, 输出通道组]；每组只加载一次输入 tile。
+    int groups = (C_OUT + OUT_GROUP - 1) / OUT_GROUP;
+    int n = blockIdx.z / groups;
+    int co0 = (blockIdx.z % groups) * OUT_GROUP;
     if (n >= N) return;
 
     constexpr int TILE_H = BLOCK_H + K - 1;
@@ -920,49 +929,51 @@ __device__ void conv_if_shared_core(
     if (h_out >= H_out || w_out >= W_out) return;
 
     // 卷积计算
-    float sum = b[co];
-    int w_base_co = co * (C_IN * K * K);
-
-    #pragma unroll
-    for (int ci = 0; ci < C_IN; ++ci) {
-        int w_base_ci = w_base_co + ci * (K * K);
+    for (int co = co0; co < co0 + OUT_GROUP && co < C_OUT; ++co) {
+        float sum = b[co];
+        int w_base_co = co * (C_IN * K * K);
 
         #pragma unroll
-        for (int kh = 0; kh < K; ++kh) {
-            int th = ty + kh;
+        for (int ci = 0; ci < C_IN; ++ci) {
+            int w_base_ci = w_base_co + ci * (K * K);
 
             #pragma unroll
-            for (int kw = 0; kw < K; ++kw) {
-                int tw = tx + kw;
+            for (int kh = 0; kh < K; ++kh) {
+                int th = ty + kh;
 
-                int idx_s = (ci * TILE_H + th) * TILE_W + tw;
-                float vin = s_in[idx_s];
+                #pragma unroll
+                for (int kw = 0; kw < K; ++kw) {
+                    int tw = tx + kw;
 
-                int idx_w = w_base_ci + kh * K + kw;
-                float ww  = w[idx_w];
+                    int idx_s = (ci * TILE_H + th) * TILE_W + tw;
+                    float vin = s_in[idx_s];
 
-                sum += vin * ww;
+                    int idx_w = w_base_ci + kh * K + kw;
+                    float ww  = w[idx_w];
+
+                    sum += vin * ww;
+                }
             }
         }
-    }
 
-    // -------- 3. IF神经元计算 --------
-    int idx_out = ((n * C_OUT + co) * H_out + h_out) * W_out + w_out;
-    int idx_v = idx_out;  // 膜电位与输出同形状
+        // -------- 3. IF神经元计算 --------
+        int idx_out = ((n * C_OUT + co) * H_out + h_out) * W_out + w_out;
+        int idx_v = idx_out;  // 膜电位与输出同形状
     
-    float vi = v[idx_v] + sum;  // 更新膜电位
+        float vi = v[idx_v] + sum;  // 更新膜电位
     
-    if (vi >= threshold) {
-        out[idx_out] = 1.0f;    // 产生脉冲
-        v[idx_v] = 0.0f;        // 重置膜电位
-    } else {
-        out[idx_out] = 0.0f;
-        v[idx_v] = vi;          // 保持膜电位
+        if (vi >= threshold) {
+            out[idx_out] = 1.0f;    // 产生脉冲
+            v[idx_v] = 0.0f;        // 重置膜电位
+        } else {
+            out[idx_out] = 0.0f;
+            v[idx_v] = vi;          // 保持膜电位
+        }
     }
 }
 
 // 融合的conv2+IF2核函数
-template<int BLOCK_H, int BLOCK_W>
+template<int BLOCK_H, int BLOCK_W, int OUT_GROUP>
 __global__ void conv2_if2_forward_shared_const(
     const float* __restrict__ in,
     float* __restrict__ v,          // IF2膜电位
@@ -978,7 +989,7 @@ __global__ void conv2_if2_forward_shared_const(
     conv_if_shared_core<
         6, 16,       // C_IN, C_OUT
         5, 1, 0,     // K, STRIDE, PADDING
-        BLOCK_H, BLOCK_W
+        BLOCK_H, BLOCK_W, OUT_GROUP
     >(in,
       d_conv2_w_const,
       d_conv2_b_const,
