@@ -1,4 +1,6 @@
 #include <iostream>
+#include <mma.h>
+#include <cuda_fp16.h>
 #include <vector>
 #include <string>
 #include <fstream>
@@ -41,18 +43,14 @@ __global__ void maxpool2d_forward_batch_fast(
     int K, int stride
 );
 
-// 全连接层 y = W x + b
-__global__ void fc_if_forward_batch(
-    const float* __restrict__ x,
-    const float* __restrict__ W,
-    const float* __restrict__ b,
-    float* __restrict__ v,
-    float* __restrict__ out,
-    int N,
-    int in_features,
-    int out_features,
-    float threshold
-);
+// FC1/FC2 权重转成 half 并补齐到 WMMA 的 16x16 tile。
+template<int IN, int OUT, int IN_PAD, int OUT_PAD>
+__global__ void prepare_fc_half(const float* src, half* dst);
+
+// 每个 warp 计算 16 张图像、16 个输出；膜电位仍用 float。
+template<int IN, int OUT, int IN_PAD>
+__global__ void fc_if_wmma(const float* x, const half* W, const float* b,
+    float* v, float* out, int N);
 
 // 把当前时间步的 logits 累加到 logits_sum 上： logits_sum += logits_t
 __global__ void fc3_and_accumulate_batch(
@@ -214,6 +212,15 @@ std::vector<int> scnn_inference(
     // 保留 v13 的异步提交，单流即可保证各层和各 batch 的执行顺序。
     cudaStream_t stream;
     checkCudaErrors(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+    half* d_fc1_w_half = nullptr;
+    half* d_fc2_w_half = nullptr;
+    checkCudaErrors(cudaMalloc(&d_fc1_w_half, 128 * FC1_IN * sizeof(half)));
+    checkCudaErrors(cudaMalloc(&d_fc2_w_half, 96 * 128 * sizeof(half)));
+    prepare_fc_half<FC1_IN, FC1_OUT, 256, 128><<<128, 256, 0, stream>>>(d_fc1_w, d_fc1_w_half);
+    checkCudaErrors(cudaGetLastError());
+    prepare_fc_half<FC2_IN, FC2_OUT, 128, 96><<<48, 256, 0, stream>>>(d_fc2_w, d_fc2_w_half);
+    checkCudaErrors(cudaGetLastError());
     // 每个 batch 写入自己的结果区，最后统一同步、argmax。
     float* h_logits = nullptr;
     checkCudaErrors(cudaMallocHost(&h_logits, num_images * FC3_OUT * sizeof(float)));
@@ -376,32 +383,26 @@ std::vector<int> scnn_inference(
 
             // (8) fc1 + IF3: [N,256] -> [N,120] -> spike
             {
-                int total = cur_batch * FC1_OUT;
-                int blocks_fc1 = (total + THREADS - 1) / THREADS;
-                fc_if_forward_batch<<<blocks_fc1, THREADS, 0, stream>>>(
+                dim3 grid_fc1((FC1_OUT + 15) / 16, (cur_batch + 15) / 16);
+                fc_if_wmma<FC1_IN, FC1_OUT, 256><<<grid_fc1, 32, 0, stream>>>(
                     d_pool2_out,   // x: [N,256]
-                    d_fc1_w, d_fc1_b,
+                    d_fc1_w_half, d_fc1_b,
                     d_if3_v,       // v: [N,120]
                     d_if3_out,     // out: [N,120]
-                    cur_batch,
-                    FC1_IN, FC1_OUT,
-                    1.0f           // threshold
+                    cur_batch
                 );
                 checkCudaErrors(cudaGetLastError());
             }
 
             // (9) fc2 + IF4: [N,120] -> [N,84] -> spike
             {
-                int total = cur_batch * FC2_OUT;
-                int blocks_fc2 = (total + THREADS - 1) / THREADS;
-                fc_if_forward_batch<<<blocks_fc2, THREADS, 0, stream>>>(
+                dim3 grid_fc2((FC2_OUT + 15) / 16, (cur_batch + 15) / 16);
+                fc_if_wmma<FC2_IN, FC2_OUT, 128><<<grid_fc2, 32, 0, stream>>>(
                     d_if3_out,     // x: [N,120]
-                    d_fc2_w, d_fc2_b,
+                    d_fc2_w_half, d_fc2_b,
                     d_if4_v,       // v: [N,84]
                     d_if4_out,     // out: [N,84]
-                    cur_batch,
-                    FC2_IN, FC2_OUT,
-                    1.0f
+                    cur_batch
                 );
                 checkCudaErrors(cudaGetLastError());
             }
@@ -448,6 +449,8 @@ std::vector<int> scnn_inference(
 
     checkCudaErrors(cudaFree(d_all_images));
     checkCudaErrors(cudaFree(d_workspace));
+    checkCudaErrors(cudaFree(d_fc1_w_half));
+    checkCudaErrors(cudaFree(d_fc2_w_half));
     checkCudaErrors(cudaFreeHost(h_logits));
     checkCudaErrors(cudaStreamDestroy(stream));
 
@@ -637,52 +640,62 @@ __global__ void maxpool2d_forward_batch_fast(
     out[idx] = max_val;
 }
 
-// x:  [N, in_features]
-// W:  [out_features, in_features]
-// b:  [out_features]
-// v:  [N, out_features]    膜电位（跨时间步累积）
-// out:[N, out_features]    spike (0/1)
-__global__ void fc_if_forward_batch(
-    const float* __restrict__ x,
-    const float* __restrict__ W,
-    const float* __restrict__ b,
-    float* __restrict__ v,
-    float* __restrict__ out,
-    int N,
-    int in_features,
-    int out_features,
-    float threshold
-){
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * out_features;
-    if (idx >= total) return;
-
-    int n  = idx / out_features;
-    int o  = idx % out_features;
-
-    const float* x_row = x + n * in_features;
-    const float* w_row = W + o * in_features;
-
-    float sum = b[o];
-    // v9 的 float4 读取；本网络 FC1/FC2 的输入维度 256/120 均为 4 的倍数。
-    // 按原来的 j 顺序累加，保持 FP32 运算顺序。
-    for (int j = 0; j < in_features; j += 4) {
-        float4 x_vec = reinterpret_cast<const float4*>(x_row + j)[0];
-        float4 w_vec = reinterpret_cast<const float4*>(w_row + j)[0];
-        sum += w_vec.x * x_vec.x;
-        sum += w_vec.y * x_vec.y;
-        sum += w_vec.z * x_vec.z;
-        sum += w_vec.w * x_vec.w;
+// W: [OUT, IN] -> [OUT_PAD, IN_PAD]。补零使每个 tile 都可直接读取。
+template<int IN, int OUT, int IN_PAD, int OUT_PAD>
+__global__ void prepare_fc_half(const float* src, half* dst) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < OUT_PAD * IN_PAD) {
+        int row = i / IN_PAD, col = i % IN_PAD;
+        dst[i] = __float2half(row < OUT && col < IN ? src[row * IN + col] : 0.0f);
     }
+}
 
-    // IF 累积 & 发放
-    float vi = v[idx] + sum;
-    if (vi >= threshold) {
-        out[idx] = 1.0f;
-        v[idx]   = 0.0f;
-    } else {
-        out[idx] = 0.0f;
-        v[idx]   = vi;
+// 一个 warp 计算 [16 张图像, 16 个输出]，使用 FP16 输入和 FP32 累加。
+// IF 的膜电位与脉冲输出仍保持原有 FP32 布局。
+template<int IN, int OUT, int IN_PAD>
+__global__ void fc_if_wmma(const float* x, const half* W, const float* b,
+    float* v, float* out, int N) {
+    using namespace nvcuda;
+    __shared__ __align__(32) half x_tile[16 * 16];
+    __shared__ __align__(32) float sum_tile[16 * 16];
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> x_frag;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> w_frag;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> sum_frag;
+    wmma::fill_fragment(sum_frag, 0.0f);
+
+    int n0 = blockIdx.y * 16;
+    int o0 = blockIdx.x * 16;
+    for (int k = 0; k < IN_PAD; k += 16) {
+        for (int i = threadIdx.x; i < 256; i += 32) {
+            int n = n0 + i / 16;
+            int feature = k + i % 16;
+            x_tile[i] = __float2half(n < N && feature < IN
+                ? x[n * IN + feature] : 0.0f);
+        }
+        __syncwarp();
+        wmma::load_matrix_sync(x_frag, x_tile, 16);
+        // 原权重 W[输出, 输入] 按列主序视为 W^T[输入, 输出]。
+        wmma::load_matrix_sync(w_frag, W + o0 * IN_PAD + k, IN_PAD);
+        wmma::mma_sync(sum_frag, x_frag, w_frag, sum_frag);
+        __syncwarp();
+    }
+    wmma::store_matrix_sync(sum_tile, sum_frag, 16, wmma::mem_row_major);
+    __syncwarp();
+
+    for (int i = threadIdx.x; i < 256; i += 32) {
+        int n = n0 + i / 16;
+        int o = o0 + i % 16;
+        if (n < N && o < OUT) {
+            int idx = n * OUT + o;
+            float vi = v[idx] + (sum_tile[i] + b[o]);
+            if (vi >= 1.0f) {
+                out[idx] = 1.0f;
+                v[idx] = 0.0f;
+            } else {
+                out[idx] = 0.0f;
+                v[idx] = vi;
+            }
+        }
     }
 }
 
@@ -705,9 +718,15 @@ __global__ void fc3_and_accumulate_batch(
     const float* w_row = W + o * IN;
 
     float sum = b[o];
-    #pragma unroll
-    for (int j = 0; j < IN; ++j)
-        sum += w_row[j] * x_row[j];
+    // FC3 的输入维度为 84，每行均按 16 字节对齐；沿用 v9 的 float4 读取。
+    for (int j = 0; j < IN; j += 4) {
+        float4 x_vec = reinterpret_cast<const float4*>(x_row + j)[0];
+        float4 w_vec = reinterpret_cast<const float4*>(w_row + j)[0];
+        sum += w_vec.x * x_vec.x;
+        sum += w_vec.y * x_vec.y;
+        sum += w_vec.z * x_vec.z;
+        sum += w_vec.w * x_vec.w;
+    }
 
     logits_sum[idx] += sum;
 }
